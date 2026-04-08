@@ -25,9 +25,6 @@ import scanpy.external as sce
 
 from mimiq import mi_negative_binomial_crossfit
 
-# import soupx
-
-
 def _condition_bar_color(cond):
     cond = str(cond)
     if cond == "COVID":
@@ -504,83 +501,6 @@ def _score_lineages(adata):
     )
     return adata
 
-
-def run_soupx_python(
-    adata,
-    adata_raw=None,
-    sample_key=None,
-    layer=None,
-    cluster_key=None,
-    method="subtraction",
-    round_to_int=False,
-    auto_est_kwargs=None,
-):
-    auto_est_kwargs = {} if auto_est_kwargs is None else dict(auto_est_kwargs)
-
-    def _get_matrix(ad):
-        X = ad.layers[layer] if layer is not None else ad.X
-        return X.tocsr(copy=False) if sparse.issparse(X) else sparse.csr_matrix(X)
-
-    def _run_one(ad_filt, ad_raw_one=None):
-        X_filt = _get_matrix(ad_filt)
-
-        if ad_raw_one is None:
-            X_raw = X_filt
-        else:
-            X_raw = _get_matrix(ad_raw_one)
-
-        meta = pd.DataFrame(index=ad_filt.obs_names)
-
-        sc_chan = soupx.SoupChannel(
-            tod=X_raw.T.tocsr(),
-            toc=X_filt.T.tocsr(),
-            metaData=meta,
-        )
-
-        if cluster_key is not None and cluster_key in ad_filt.obs:
-            sc_chan.setClusters(ad_filt.obs[cluster_key].astype(str).to_numpy())
-
-        sc_chan = soupx.autoEstCont(sc_chan, **auto_est_kwargs)
-        corrected = soupx.adjustCounts(
-            sc_chan,
-            method=method,
-            roundToInt=round_to_int,
-        )
-
-        ad_out = ad_filt.copy()
-        ad_out.X = corrected.T.tocsr() if sparse.issparse(corrected) else corrected.T
-        return ad_out
-
-    ad_filt = adata.copy()
-
-    if sample_key is not None and sample_key in ad_filt.obs:
-        corrected = []
-        for sample in pd.unique(ad_filt.obs[sample_key].astype(str)):
-            m = ad_filt.obs[sample_key].astype(str).eq(sample).to_numpy(copy=False)
-            ad_s = ad_filt[m].copy()
-
-            if adata_raw is not None:
-                if sample_key not in adata_raw.obs:
-                    raise KeyError(f"{sample_key!r} not found in adata_raw.obs")
-                m_raw = (
-                    adata_raw.obs[sample_key]
-                    .astype(str)
-                    .eq(sample)
-                    .to_numpy(copy=False)
-                )
-                ad_raw_s = adata_raw[m_raw].copy()
-            else:
-                ad_raw_s = None
-
-            corrected.append(_run_one(ad_s, ad_raw_s))
-
-        ad_out = sc.concat(corrected, join="outer", merge="same")
-        ad_out = ad_out[adata.obs_names].copy()
-        return ad_out
-
-    return _run_one(ad_filt, adata_raw)
-
-
 def qc_filter_tcells(
     adata,
     sample_key=None,
@@ -595,25 +515,11 @@ def qc_filter_tcells(
     require_cd3=True,
     out_dir=None,
     seed=0,
-    run_soupx=False,
     soupx_layer=None,
 ):
     ad = adata.copy()
     if sparse.issparse(ad.X):
         ad.X = ad.X.tocsr(copy=False)
-
-    if run_soupx:
-        ad_raw = None
-
-        ad = run_soupx_python(
-            adata=ad,
-            adata_raw=ad_raw,
-            sample_key=sample_key,
-            layer=soupx_layer,
-            cluster_key="annotation_detailed",
-        )
-        if sparse.issparse(ad.X):
-            ad.X = ad.X.tocsr(copy=False)
 
     _add_standard_qc_metrics(ad)
 
@@ -755,68 +661,6 @@ def qc_filter_tcells(
 
 def parse_list(s):
     return [x.strip() for x in str(s).split(",") if x.strip()]
-
-
-CD4_SPECIALISED_TYPES = [
-    "T CD4 naive",
-    "T CD4 helper",
-    "T reg",
-    "T CD4 naive IFN stim",
-    "T CD4 CTL",
-]
-
-CD8_SPECIALISED_TYPES = [
-    "T CD8 CTL",
-    "T CD8 naive",
-    "T CD8 CM",
-    "T CD8 EMRA",
-    "T CD8 EM",
-    "T CD8 CTL IFN stim",
-]
-
-SPECIAL_TCELL_EXPANSIONS = {
-    "T CD4+": CD4_SPECIALISED_TYPES,
-    "T CD8+": CD8_SPECIALISED_TYPES,
-}
-
-
-def expand_tcell_types(requested_tcell_types, available_cell_types):
-    available_set = set(str(x) for x in available_cell_types)
-    out = []
-
-    for t in requested_tcell_types:
-        t = str(t).strip()
-
-        if t in available_set:
-            out.append(t)
-            continue
-
-        if t == "T CD4+":
-            cd4_like = [
-                "T CD4 naive",
-                "T CD4 memory",
-                "T helper",
-                "T follicular helper",
-                "T reg",
-            ]
-            out.extend([x for x in cd4_like if x in available_set])
-            continue
-
-        if t == "T CD8+":
-            cd8_like = [
-                "T CD8 naive",
-                "T CD8 memory",
-                "T CD8 CTL",
-            ]
-            out.extend([x for x in cd8_like if x in available_set])
-            continue
-
-        if t in available_set:
-            out.append(t)
-
-    out = list(dict.fromkeys(out))
-    return out
-
 
 def _slug(s):
     s = str(s)
