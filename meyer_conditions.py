@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# time python meyer_conditions.py --h5ad meyer_pbmcs/meyer_nikolic_covid_pbmc_raw.h5ad --out_dir OUT_TCELL_REWIRING_5N_BOTH_SUBTYPES --pval_threshold 0.05 --remove_mt_genes --ego_top_k_neighbors 5 --tcell_types "T CD4 naive" --zi_max_iterations 1
+# time python meyer_conditions.py --h5ad meyer_pbmcs/meyer_nikolic_covid_pbmc_raw.h5ad --out_dir OUT_TCELL_REWIRING_5N_BOTH_SUBTYPES --pval_threshold 0.05 --remove_mt_genes --ego_top_k_neighbors 5 --tcell_types "T CD4 naive" --zi_max_iterations 1 --plot_only
 import os
 
 os.environ.setdefault("OMP_NUM_THREADS", "12")
@@ -17,13 +19,14 @@ import pandas as pd
 import scanpy as sc
 from scipy import sparse
 from scipy.special import gammaln
-from scipy.stats import chi2
+from scipy.stats import chi2, spearmanr
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import scanpy.external as sce
 
-from mimiq import mi_negative_binomial_crossfit
+# import soupx
+
 
 def _condition_bar_color(cond):
     cond = str(cond)
@@ -501,6 +504,83 @@ def _score_lineages(adata):
     )
     return adata
 
+
+def run_soupx_python(
+    adata,
+    adata_raw=None,
+    sample_key=None,
+    layer=None,
+    cluster_key=None,
+    method="subtraction",
+    round_to_int=False,
+    auto_est_kwargs=None,
+):
+    auto_est_kwargs = {} if auto_est_kwargs is None else dict(auto_est_kwargs)
+
+    def _get_matrix(ad):
+        X = ad.layers[layer] if layer is not None else ad.X
+        return X.tocsr(copy=False) if sparse.issparse(X) else sparse.csr_matrix(X)
+
+    def _run_one(ad_filt, ad_raw_one=None):
+        X_filt = _get_matrix(ad_filt)
+
+        if ad_raw_one is None:
+            X_raw = X_filt
+        else:
+            X_raw = _get_matrix(ad_raw_one)
+
+        meta = pd.DataFrame(index=ad_filt.obs_names)
+
+        sc_chan = soupx.SoupChannel(
+            tod=X_raw.T.tocsr(),
+            toc=X_filt.T.tocsr(),
+            metaData=meta,
+        )
+
+        if cluster_key is not None and cluster_key in ad_filt.obs:
+            sc_chan.setClusters(ad_filt.obs[cluster_key].astype(str).to_numpy())
+
+        sc_chan = soupx.autoEstCont(sc_chan, **auto_est_kwargs)
+        corrected = soupx.adjustCounts(
+            sc_chan,
+            method=method,
+            roundToInt=round_to_int,
+        )
+
+        ad_out = ad_filt.copy()
+        ad_out.X = corrected.T.tocsr() if sparse.issparse(corrected) else corrected.T
+        return ad_out
+
+    ad_filt = adata.copy()
+
+    if sample_key is not None and sample_key in ad_filt.obs:
+        corrected = []
+        for sample in pd.unique(ad_filt.obs[sample_key].astype(str)):
+            m = ad_filt.obs[sample_key].astype(str).eq(sample).to_numpy(copy=False)
+            ad_s = ad_filt[m].copy()
+
+            if adata_raw is not None:
+                if sample_key not in adata_raw.obs:
+                    raise KeyError(f"{sample_key!r} not found in adata_raw.obs")
+                m_raw = (
+                    adata_raw.obs[sample_key]
+                    .astype(str)
+                    .eq(sample)
+                    .to_numpy(copy=False)
+                )
+                ad_raw_s = adata_raw[m_raw].copy()
+            else:
+                ad_raw_s = None
+
+            corrected.append(_run_one(ad_s, ad_raw_s))
+
+        ad_out = sc.concat(corrected, join="outer", merge="same")
+        ad_out = ad_out[adata.obs_names].copy()
+        return ad_out
+
+    return _run_one(ad_filt, adata_raw)
+
+
 def qc_filter_tcells(
     adata,
     sample_key=None,
@@ -515,11 +595,25 @@ def qc_filter_tcells(
     require_cd3=True,
     out_dir=None,
     seed=0,
+    run_soupx=False,
     soupx_layer=None,
 ):
     ad = adata.copy()
     if sparse.issparse(ad.X):
         ad.X = ad.X.tocsr(copy=False)
+
+    if run_soupx:
+        ad_raw = None
+
+        ad = run_soupx_python(
+            adata=ad,
+            adata_raw=ad_raw,
+            sample_key=sample_key,
+            layer=soupx_layer,
+            cluster_key="annotation_detailed",
+        )
+        if sparse.issparse(ad.X):
+            ad.X = ad.X.tocsr(copy=False)
 
     _add_standard_qc_metrics(ad)
 
@@ -662,6 +756,68 @@ def qc_filter_tcells(
 def parse_list(s):
     return [x.strip() for x in str(s).split(",") if x.strip()]
 
+
+CD4_SPECIALISED_TYPES = [
+    "T CD4 naive",
+    "T CD4 helper",
+    "T reg",
+    "T CD4 naive IFN stim",
+    "T CD4 CTL",
+]
+
+CD8_SPECIALISED_TYPES = [
+    "T CD8 CTL",
+    "T CD8 naive",
+    "T CD8 CM",
+    "T CD8 EMRA",
+    "T CD8 EM",
+    "T CD8 CTL IFN stim",
+]
+
+SPECIAL_TCELL_EXPANSIONS = {
+    "T CD4+": CD4_SPECIALISED_TYPES,
+    "T CD8+": CD8_SPECIALISED_TYPES,
+}
+
+
+def expand_tcell_types(requested_tcell_types, available_cell_types):
+    available_set = set(str(x) for x in available_cell_types)
+    out = []
+
+    for t in requested_tcell_types:
+        t = str(t).strip()
+
+        if t in available_set:
+            out.append(t)
+            continue
+
+        if t == "T CD4+":
+            cd4_like = [
+                "T CD4 naive",
+                "T CD4 memory",
+                "T helper",
+                "T follicular helper",
+                "T reg",
+            ]
+            out.extend([x for x in cd4_like if x in available_set])
+            continue
+
+        if t == "T CD8+":
+            cd8_like = [
+                "T CD8 naive",
+                "T CD8 memory",
+                "T CD8 CTL",
+            ]
+            out.extend([x for x in cd8_like if x in available_set])
+            continue
+
+        if t in available_set:
+            out.append(t)
+
+    out = list(dict.fromkeys(out))
+    return out
+
+
 def _slug(s):
     s = str(s)
     s = re.sub(r"[^A-Za-z0-9._-]+", "_", s)
@@ -674,10 +830,11 @@ def _safe_mkdir(p):
     return p
 
 
-def _savefig(path):
+def _savefig(path, close=True):
     plt.tight_layout()
     plt.savefig(path, dpi=160)
-    plt.close()
+    if close:
+        plt.close()
 
 
 def _to_dense_int32(X):
@@ -834,6 +991,7 @@ def compute_mi_edges_zinb_crossfit(
     seed=0,
     min_expected=5.0,
 ):
+    from fast_mutual_information import mi_negative_binomial_crossfit
 
     n_cells = counts_dense.shape[0]
     n_edges = pairs_i.shape[0]
@@ -872,7 +1030,8 @@ def compute_mi_edges_zinb_crossfit(
             int(min_pop),
             int(seed),
             float(min_expected),
-            use_empirical_marginals=False,
+            # use_empirical_marginals=False,
+            use_empirical_marginals=True,
         )
 
         mi_val = float(mi_mat[0, 1])
@@ -1150,7 +1309,7 @@ def plot_de_histograms(de_df, title, out_prefix, bins=60):
         )
         x = x[np.isfinite(x)]
         if x.size > 0:
-            plt.figure(figsize=(8.5, 5.0))
+            plt.figure(figsize=(6, 4))
             plt.hist(x, bins=int(bins))
             plt.xlabel("Log fold change")
             plt.ylabel("genes")
@@ -1166,7 +1325,7 @@ def plot_de_histograms(de_df, title, out_prefix, bins=60):
         p = pd.to_numeric(de_df[pcol], errors="coerce").to_numpy(dtype=float)
         p = p[np.isfinite(p) & (p > 0)]
         if p.size > 0:
-            plt.figure(figsize=(8.5, 5.0))
+            plt.figure(figsize=(6, 4))
             plt.hist(-np.log10(p), bins=int(bins))
             plt.xlabel(
                 "-log10 adjusted p-value" if pcol == "pvals_adj" else "-log10 p-value"
@@ -1276,7 +1435,7 @@ def _plot_graph_fixed_pos(G, pos, out_png, condition, title, focal_gene):
             label_pos[node][0] += dx
             label_pos[node][1] += dy
 
-    nx.draw_networkx_labels(G, label_pos, font_size=16)
+    nx.draw_networkx_labels(G, label_pos, font_size=16, clip_on=False)
     # plt.title(title)
     plt.axis("off")
 
@@ -1843,6 +2002,280 @@ def make_plots_for_analysis(
     return True
 
 
+def _safe_neglog10_pval(x, floor=1e-300):
+    x = np.asarray(x, dtype=np.float64)
+    out = np.full(x.shape, np.nan, dtype=np.float64)
+    m = np.isfinite(x) & (x > 0)
+    out[m] = -np.log10(np.maximum(x[m], float(floor)))
+    return out
+
+
+def _infer_mi_threshold(df_edges, mi_quantile=0.90):
+    d = df_edges.copy()
+    if "mi_raw" not in d.columns:
+        return np.nan
+
+    d["mi_raw"] = pd.to_numeric(d["mi_raw"], errors="coerce")
+    d = d[np.isfinite(d["mi_raw"])].copy()
+    if d.shape[0] == 0:
+        return np.nan
+
+    if "significant" in d.columns:
+        sig = d["significant"].astype(bool).to_numpy(copy=False)
+        if sig.any():
+            x = d.loc[sig, "mi_raw"].to_numpy(dtype=np.float64)
+            x = x[np.isfinite(x)]
+            if x.size > 0:
+                return float(np.min(x))
+
+    return float(
+        np.nanquantile(d["mi_raw"].to_numpy(dtype=np.float64), float(mi_quantile))
+    )
+
+
+def plot_mi_pvalue_relationship(
+    df_edges,
+    condition,
+    title,
+    out_png,
+    out_csv=None,
+    pval_threshold=0.05,
+    mi_quantile=0.90,
+    label_top_n=12,
+):
+    if df_edges.shape[0] == 0:
+        return False
+
+    d = df_edges.copy()
+
+    required = {"gene1", "gene2", "mi_raw", "pval"}
+    if not required.issubset(set(d.columns)):
+        return False
+
+    d["gene1"] = d["gene1"].astype(str)
+    d["gene2"] = d["gene2"].astype(str)
+    d["edge"] = d["gene1"] + "–" + d["gene2"]
+    d["mi_raw"] = pd.to_numeric(d["mi_raw"], errors="coerce")
+    d["pval"] = pd.to_numeric(d["pval"], errors="coerce")
+    d["neglog10_pval"] = _safe_neglog10_pval(d["pval"].to_numpy(dtype=np.float64))
+
+    d = d[
+        np.isfinite(d["mi_raw"].to_numpy(dtype=np.float64))
+        & np.isfinite(d["neglog10_pval"].to_numpy(dtype=np.float64))
+    ].copy()
+    if d.shape[0] == 0:
+        return False
+
+    mi_threshold = _infer_mi_threshold(d, mi_quantile=mi_quantile)
+    p_line = -np.log10(max(float(pval_threshold), 1e-300))
+
+    d["passes_p"] = d["pval"].to_numpy(dtype=np.float64) <= float(pval_threshold)
+    d["passes_mi"] = d["mi_raw"].to_numpy(dtype=np.float64) >= float(mi_threshold)
+
+    d["category"] = "neither"
+    d.loc[d["passes_p"] & ~d["passes_mi"], "category"] = "p_only"
+    d.loc[~d["passes_p"] & d["passes_mi"], "category"] = "mi_only"
+    d.loc[d["passes_p"] & d["passes_mi"], "category"] = "both"
+
+    rho = np.nan
+    if d.shape[0] >= 3:
+        rho = float(
+            spearmanr(
+                d["mi_raw"].to_numpy(dtype=np.float64),
+                d["neglog10_pval"].to_numpy(dtype=np.float64),
+                nan_policy="omit",
+            ).statistic
+        )
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+
+    order = ["neither", "p_only", "mi_only", "both"]
+    colors = {
+        "neither": "#DDDDDD",
+        "p_only": "#1EA896",
+        "mi_only": "#1D3557",
+        "both": "#FF715B",
+    }
+    labels = {
+        "neither": "Fails both",
+        "p_only": "Passes p-value",
+        "mi_only": "Passes MI",
+        "both": "Passes both",
+    }
+
+    print(out_png)
+
+    for cat in order:
+        dd = d[d["category"].astype(str).eq(cat)]
+        if dd.shape[0] == 0:
+            continue
+
+        print(labels[cat], dd.shape[0])
+
+        ax.scatter(
+            dd["mi_raw"].to_numpy(dtype=np.float64),
+            dd["neglog10_pval"].to_numpy(dtype=np.float64),
+            s=22 if cat == "neither" else 22,
+            alpha=0.35 if cat == "neither" else 0.90,
+            c=colors[cat],
+            linewidths=0,
+            # label=f"{labels[cat]} (n={dd.shape[0]})",
+            # label=f"{labels[cat]}",
+            rasterized=True,
+        )
+
+    ax.axhline(p_line, linestyle="--", linewidth=1.2, color="black")
+    ax.axvline(float(mi_threshold), linestyle="--", linewidth=1.2, color="black")
+
+    ann_rows = []
+    d_p_only = d[d["category"].astype(str).eq("p_only")].copy()
+    d_mi_only = d[d["category"].astype(str).eq("mi_only")].copy()
+    d_both = d[d["category"].astype(str).eq("both")].copy()
+
+    if d_p_only.shape[0] > 0:
+        ann_rows.append(d_p_only.nsmallest(max(1, label_top_n // 3), "pval"))
+    if d_mi_only.shape[0] > 0:
+        ann_rows.append(d_mi_only.nlargest(max(1, label_top_n // 3), "mi_raw"))
+    if d_both.shape[0] > 0:
+        ann_rows.append(
+            d_both.assign(rank_key=d_both["neglog10_pval"] * d_both["mi_raw"]).nlargest(
+                max(1, label_top_n // 3), "rank_key"
+            )
+        )
+
+    # if len(ann_rows) > 0:
+    #     ann = pd.concat(ann_rows, axis=0, ignore_index=True)
+    #     ann = ann.drop_duplicates(subset=["edge"]).head(int(label_top_n))
+    #     for _, r in ann.iterrows():
+    #         ax.text(
+    #             float(r["mi_raw"]),
+    #             float(r["neglog10_pval"]),
+    #             str(r["edge"]),
+    #             fontsize=7,
+    #             alpha=0.9,
+    #         )
+
+    ax.tick_params(axis="both", which="major", labelsize=16)
+
+    ax.set_xlabel("Mutual information", fontsize=22)
+    ax.set_ylabel("-log10 p-value", fontsize=22)
+    # ax.set_title(f"{title} — {condition}")
+
+    _savefig(out_png, close=False)
+
+    for cat in order:
+        dd = d[d["category"].astype(str).eq(cat)]
+        if dd.shape[0] == 0:
+            continue
+        ax.scatter(
+            -1,
+            -1,
+            s=22 if cat == "neither" else 22,
+            alpha=0.9 if cat == "neither" else 0.90,
+            c=colors[cat],
+            edgecolors="black",
+            linewidths=0.8,
+            # label=f"{labels[cat]} (n={dd.shape[0]})",
+            label=f"{labels[cat]}",
+            rasterized=True,
+        )
+
+    ax.legend(loc="upper left", fontsize=18, frameon=True, framealpha=1.0)
+
+    ax.set_xlim(0, 0.015)
+    ax.set_ylim(0, 10)
+
+    _savefig(out_png[:-4] + "_zoom.pdf")
+
+    if out_csv is not None:
+        summary = (
+            d.groupby("category", as_index=False)
+            .agg(
+                n_edges=("category", "size"),
+                median_mi=("mi_raw", "median"),
+                median_neglog10_p=("neglog10_pval", "median"),
+            )
+            .sort_values("n_edges", ascending=False)
+            .reset_index(drop=True)
+        )
+        summary["condition"] = str(condition)
+        summary["pval_threshold"] = float(pval_threshold)
+        summary["mi_threshold"] = float(mi_threshold)
+        summary["spearman_rho_mi_vs_neglog10_p"] = (
+            float(rho) if np.isfinite(rho) else np.nan
+        )
+        summary.to_csv(out_csv, index=False)
+
+    return True
+
+
+def _load_edges_from_analysis_or_cache(out_dir, condition_key, cond0, cond1):
+    loaded = load_analysis_tables(out_dir, condition_key, cond0, cond1)
+    if loaded is not None:
+        return loaded["df0"].copy(), loaded["df1"].copy()
+
+    cache_dir = os.path.join(out_dir, "cache")
+    cond0_tag = f"{condition_key}_{_slug(cond0)}"
+    cond1_tag = f"{condition_key}_{_slug(cond1)}"
+
+    res0 = load_condition_cache(cache_dir, cond0_tag)
+    res1 = load_condition_cache(cache_dir, cond1_tag)
+    if res0 is None or res1 is None:
+        return None, None
+
+    return res0["edges"].copy(), res1["edges"].copy()
+
+
+def make_mi_pvalue_plots_for_analysis(
+    out_dir,
+    title,
+    condition_key,
+    cond0,
+    cond1,
+    pval_threshold=0.05,
+    mi_quantile=0.90,
+):
+    df0, df1 = _load_edges_from_analysis_or_cache(out_dir, condition_key, cond0, cond1)
+    if df0 is None or df1 is None:
+        return False
+
+    plots_dir = _safe_mkdir(os.path.join(out_dir, "plots"))
+
+    ok0 = plot_mi_pvalue_relationship(
+        df_edges=df0,
+        condition=str(cond0),
+        title=f"{title} — MI versus significance",
+        out_png=os.path.join(
+            plots_dir,
+            f"mi_pval_{condition_key}_{_slug(cond0)}.pdf",
+        ),
+        out_csv=os.path.join(
+            out_dir,
+            f"mi_pval_summary_{condition_key}_{_slug(cond0)}.csv",
+        ),
+        pval_threshold=float(pval_threshold),
+        mi_quantile=float(mi_quantile),
+    )
+
+    ok1 = plot_mi_pvalue_relationship(
+        df_edges=df1,
+        condition=str(cond1),
+        title=f"{title} — MI versus significance",
+        out_png=os.path.join(
+            plots_dir,
+            f"mi_pval_{condition_key}_{_slug(cond1)}.pdf",
+        ),
+        out_csv=os.path.join(
+            out_dir,
+            f"mi_pval_summary_{condition_key}_{_slug(cond1)}.csv",
+        ),
+        pval_threshold=float(pval_threshold),
+        mi_quantile=float(mi_quantile),
+    )
+
+    return bool(ok0 or ok1)
+
+
 def run_two_condition_rewiring(
     adata,
     out_dir,
@@ -1864,6 +2297,7 @@ def run_two_condition_rewiring(
     zi_max_iterations=1000,
     zi_alpha_init=0.05,
     crossfit_min_expected=5.0,
+    mi_quantile=0.90,
 ):
     os.makedirs(out_dir, exist_ok=True)
     if cache_dir is None:
@@ -1978,6 +2412,16 @@ def run_two_condition_rewiring(
         out_dir, condition_key, cond0, cond1, df0, df1, dmin, gene_rw, summary
     )
 
+    make_mi_pvalue_plots_for_analysis(
+        out_dir=out_dir,
+        title=title,
+        condition_key=condition_key,
+        cond0=cond0,
+        cond1=cond1,
+        pval_threshold=pval_threshold,
+        mi_quantile=0.90,
+    )
+
     run_scanpy_de_and_save(
         adata=adata,
         out_dir=out_dir,
@@ -2090,6 +2534,16 @@ def rerender_plots_from_metadata(out_dir, adata, status_key="COVID_status"):
     for a in analyses:
         analysis_out_dir = os.path.join(out_dir, a["dir"])
 
+        make_mi_pvalue_plots_for_analysis(
+            out_dir=analysis_out_dir,
+            title=a["title"],
+            condition_key=a["condition_key"],
+            cond0=a["cond0"],
+            cond1=a["cond1"],
+            pval_threshold=float(meta.get("pval_threshold", 0.05)),
+            mi_quantile=float(meta.get("mi_quantile", 0.90)),
+        )
+
         make_plots_for_analysis(
             out_dir=analysis_out_dir,
             title=a["title"],
@@ -2154,6 +2608,7 @@ def _write_run_metadata(
                 "analyses": analyses,
                 "binomial_thin": bool(args.binomial_thin),
                 "binomial_thin_sigma": float(args.binomial_thin_sigma),
+                "mi_quantile": float(args.mi_quantile),
             },
             f,
             indent=2,
@@ -2214,10 +2669,42 @@ def main():
     ap.add_argument("--use_cache", action="store_true")
     ap.add_argument("--plot_only", action="store_true")
 
+    ap.add_argument("--mi_quantile", type=float, default=0.90)
+    ap.add_argument("--mi_pvalue_plot_only", action="store_true")
+
     args = ap.parse_args()
 
     out_dir = str(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
+
+    if args.mi_pvalue_plot_only:
+        adata = sc.read_h5ad(args.h5ad)
+        if sparse.issparse(adata.X):
+            adata.X = adata.X.tocsr(copy=False)
+
+        meta_path = os.path.join(out_dir, "run_metadata.json")
+        if not os.path.exists(meta_path):
+            raise ValueError(f"Missing metadata file: {meta_path}")
+
+        with open(meta_path, "r") as f:
+            meta = json.load(f)
+
+        analyses = meta.get("analyses", [])
+        for a in analyses:
+            analysis_out_dir = os.path.join(out_dir, a["dir"])
+            make_mi_pvalue_plots_for_analysis(
+                out_dir=analysis_out_dir,
+                title=a["title"],
+                condition_key=a["condition_key"],
+                cond0=a["cond0"],
+                cond1=a["cond1"],
+                pval_threshold=float(meta.get("pval_threshold", args.pval_threshold)),
+                mi_quantile=float(meta.get("mi_quantile", args.mi_quantile)),
+            )
+
+        print("MI–p-value plots re-rendered from saved tables/cache.")
+        print(f"Wrote outputs to: {out_dir}")
+        return
 
     if args.plot_only:
         adata = sc.read_h5ad(args.h5ad)
@@ -2459,6 +2946,7 @@ def main():
                     zi_max_iterations=int(args.zi_max_iterations),
                     zi_alpha_init=float(args.zi_alpha_init),
                     crossfit_min_expected=float(args.crossfit_min_expected),
+                    mi_quantile=float(args.mi_quantile),
                 )
                 print("  COVID vs Not-COVID analysis ok:", ok)
 
@@ -2561,6 +3049,7 @@ def main():
                     zi_max_iterations=int(args.zi_max_iterations),
                     zi_alpha_init=float(args.zi_alpha_init),
                     crossfit_min_expected=float(args.crossfit_min_expected),
+                    mi_quantile=float(args.mi_quantile),
                 )
                 print("  Adult vs Paediatric analysis ok:", ok)
 
