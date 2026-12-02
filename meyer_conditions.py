@@ -1396,7 +1396,9 @@ def _plot_graph_fixed_pos(G, pos, out_png, condition, title, focal_gene):
     if "not" in condition.lower():
         node_color = "#1D3557"
 
-    plt.figure(figsize=(6, 4))
+    # Same aspect ratio as the slot the panel is placed in for Fig. 6 (375 x 285 pt in
+    # render_pbmc_paper.REWIRING_RECTS), so the nodes are not stretched into ellipses.
+    plt.figure(figsize=(6, 6 * 285 / 375))
 
     edges = list(G.edges())
     w = np.array([G[u][v].get("weight", 0.0) for u, v in edges], dtype=float)
@@ -1439,14 +1441,26 @@ def _plot_graph_fixed_pos(G, pos, out_png, condition, title, focal_gene):
     # plt.title(title)
     plt.axis("off")
 
-    xy = np.array(list(label_pos.values()), dtype=float)
+    # Axis limits must contain the nodes as well as the (offset) labels, plus the marker radius;
+    # limits from the label positions alone clipped nodes whose label is shifted inwards.
+    xy = np.array(
+        [np.asarray(pos[n], dtype=float) for n in nodes] + list(label_pos.values()), dtype=float
+    )
     if xy.size > 0:
+        ax = plt.gca()
         x_min, y_min = xy.min(axis=0)
         x_max, y_max = xy.max(axis=0)
-        dx = x_max - x_min
-        dy = y_max - y_min
-        plt.xlim(x_min - 0.08 * max(dx, 1.0), x_max + 0.08 * max(dx, 1.0))
-        plt.ylim(y_min - 0.08 * max(dy, 1.0), y_max + 0.08 * max(dy, 1.0))
+        span_x = max(x_max - x_min, 1.0)
+        span_y = max(y_max - y_min, 1.0)
+        ax.set_xlim(x_min - 0.05 * span_x, x_max + 0.05 * span_x)
+        ax.set_ylim(y_min - 0.05 * span_y, y_max + 0.05 * span_y)
+        # Marker radius in data units for the current axes size, with 30% headroom.
+        radius_px = 0.5 * np.sqrt(float(node_sizes.max()) * 100.0) * plt.gcf().dpi / 72.0
+        box = ax.get_window_extent()
+        pad_x = 1.3 * radius_px * (ax.get_xlim()[1] - ax.get_xlim()[0]) / box.width
+        pad_y = 1.3 * radius_px * (ax.get_ylim()[1] - ax.get_ylim()[0]) / box.height
+        ax.set_xlim(x_min - 0.05 * span_x - pad_x, x_max + 0.05 * span_x + pad_x)
+        ax.set_ylim(y_min - 0.05 * span_y - pad_y, y_max + 0.05 * span_y + pad_y)
 
     _savefig(out_png)
 

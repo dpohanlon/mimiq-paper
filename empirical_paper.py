@@ -17,39 +17,87 @@ from paper_counts import counts_digest, counts_int32
 MIMIQ_COMMIT = "47a1dcb366bcf8f8656ab6e7d1368776fbfe6c39"
 
 
-def empirical_pair_results(matrix, *, min_pop, min_expected, seed, pseudocount,
-                           inference_min_pop=None, inference_pseudocount=None):
+REFERENCES = ("trace", "satterthwaite")
+
+
+def reference_scale_dof(df, tau, tau2, reference="trace"):
+    """Scale a and dof b of the a * chi2_b reference for the cross-fit Pearson statistic.
+
+    Under the fitted product null the statistic tends to sum_i lambda_i chi2_1, where the
+    lambda_i are the eigenvalues of I - V V^T - M M^T on the df-dimensional residual space.
+    With tau = tr(M M^T) and tau2 = ||M^T M||_F^2,
+        sum lambda = df - tau,   sum lambda^2 = df - 2 tau + tau2.
+    "satterthwaite" matches both moments; "trace" matches only the mean (a = 1).
+    """
+    if reference not in REFERENCES:
+        raise ValueError(f"reference must be one of {REFERENCES}")
+    first = df - tau
+    if reference == "trace":
+        return np.ones_like(first), first
+    second = df - 2.0 * tau + tau2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return second / first, first**2 / second
+
+
+def empirical_pair_statistics(matrix, *, min_pop, min_expected, seed, pseudocount,
+                              inference_min_pop=None, inference_pseudocount=None):
+    """Upper-triangle MI, cross-fit Pearson statistic, df, tr(MM^T) and ||M^T M||_F^2."""
     options = {} if inference_pseudocount is None else {"inference_pseudocount": inference_pseudocount}
-    mi, q, df, tau = mimiq.mi_empirical_crossfit_trace(
+    mi, q, df, tau, tau2 = mimiq.mi_empirical_crossfit_trace(
         matrix, min_pop=min_pop, seed=seed, min_expected=min_expected,
         empirical_pseudocount=pseudocount, inference_min_pop=inference_min_pop, **options,
     )
     upper = np.triu_indices(matrix.shape[1], 1)
-    mi, q, df, tau = (item[upper] for item in (mi, q, df, tau))
+    return (upper, *(item[upper] for item in (mi, q, df, tau, tau2)))
+
+
+def empirical_pair_results(matrix, *, min_pop, min_expected, seed, pseudocount,
+                           inference_min_pop=None, inference_pseudocount=None,
+                           reference="trace"):
+    upper, mi, q, df, tau, tau2 = empirical_pair_statistics(
+        matrix, min_pop=min_pop, min_expected=min_expected, seed=seed, pseudocount=pseudocount,
+        inference_min_pop=inference_min_pop, inference_pseudocount=inference_pseudocount,
+    )
+    pval, nominal, log_pval = pair_pvalues(q, df, tau, tau2, reference)
+    return upper, mi, q, df, tau, pval, nominal, log_pval
+
+
+def pair_pvalues(q, df, tau, tau2, reference="trace"):
+    """Reference p-value, nominal chi2_df p-value and log reference p-value."""
     nu = df - tau
-    valid = np.isfinite(q) & np.isfinite(df) & np.isfinite(tau) & (q >= 0)
+    valid = np.isfinite(q) & np.isfinite(df) & np.isfinite(tau) & np.isfinite(tau2) & (q >= 0)
     valid &= (df >= 0) & (tau >= -1e-8) & (tau <= df + 1e-8)
+    valid &= (tau2 >= -1e-8) & (tau2 <= tau + 1e-8)
     degenerate = valid & (nu <= 1e-12) & (q == 0)
-    trace = np.full(q.shape, np.nan)
+    scale, dof = reference_scale_dof(df, tau, tau2, reference)
+    positive = valid & (nu > 1e-12) & (scale > 0) & (dof > 0)
+    pval = np.full(q.shape, np.nan)
     nominal = np.full(q.shape, np.nan)
-    positive = valid & (nu > 1e-12)
-    trace[positive] = chi2.sf(q[positive], nu[positive])
-    trace[degenerate] = 1.0
+    pval[positive] = chi2.sf(q[positive] / scale[positive], dof[positive])
+    pval[degenerate] = 1.0
     nominal[valid & (df > 0)] = chi2.sf(q[valid & (df > 0)], df[valid & (df > 0)])
     nominal[valid & (df == 0) & (q == 0)] = 1.0
-    log_trace = np.full(q.shape, np.nan)
-    with np.errstate(divide="ignore"):
-        log_trace[positive] = np.log(trace[positive])
-    log_trace[degenerate] = 0.0
-    return upper, mi, q, df, tau, trace, nominal, log_trace
+    log_pval = np.full(q.shape, np.nan)
+    log_pval[positive] = chi2.logsf(q[positive] / scale[positive], dof[positive])
+    log_pval[degenerate] = 0.0
+    return pval, nominal, log_pval
 
 
-def arm_edges(counts, genes, *, min_pop, min_expected, seed, pseudocount, inference_pseudocount, alpha):
+def arm_edges(counts, genes, *, min_pop, min_expected, seed, pseudocount, inference_pseudocount, alpha,
+              reference="trace", marginals="empirical"):
     started = perf_counter()
-    ij, mi, q, df, tau, p, nominal, log_p = empirical_pair_results(
-        counts, min_pop=min_pop, min_expected=min_expected, seed=seed, pseudocount=pseudocount,
-        inference_pseudocount=inference_pseudocount,
-    )
+    if marginals == "empirical":
+        ij, mi, q, df, tau, tau2 = empirical_pair_statistics(
+            counts, min_pop=min_pop, min_expected=min_expected, seed=seed, pseudocount=pseudocount,
+            inference_pseudocount=inference_pseudocount,
+        )
+    else:
+        from parametric_paper import parametric_pair_statistics  # imports pair_pvalues from here
+        ij, mi, q, df, tau, tau2 = parametric_pair_statistics(
+            counts, model=marginals, min_pop=min_pop, min_expected=min_expected, seed=seed,
+        )
+    p, nominal, log_p = pair_pvalues(q, df, tau, tau2, reference)
+    scale, ref_dof = reference_scale_dof(df, tau, tau2, reference)
     left, right = genes[ij[0]], genes[ij[1]]
     swap = left > right
     threshold = np.quantile(mi[np.isfinite(mi)], 0.90)
@@ -57,14 +105,15 @@ def arm_edges(counts, genes, *, min_pop, min_expected, seed, pseudocount, infere
     edges = pd.DataFrame({
         "gene1": np.where(swap, right, left), "gene2": np.where(swap, left, right),
         "mi_raw": mi, "chi2_cv": q, "dof_cv": df, "trace_removed": tau,
-        "trace_dof": df - tau, "pval": p, "pval_nominal": nominal,
+        "trace_dof": df - tau, "trace_squared": tau2, "reference_scale": scale,
+        "reference_dof": ref_dof, "pval": p, "pval_nominal": nominal,
         "log_pval": log_p, "significant": retained, "mi_sig": np.where(retained, mi, 0.0),
     })
     diagnostics = {"rows": counts.shape[0], "genes": counts.shape[1], "pairs": len(edges),
                    "finite_p": int(np.isfinite(p).sum()), "zero_df": int((df == 0).sum()),
                    "trace_p_underflow": int((p == 0).sum()), "mi_p90": float(threshold),
                    "both_thresholds": int(retained.sum()), "elapsed_seconds": perf_counter() - started,
-                   "seed": seed}
+                   "seed": seed, "reference": reference, "marginals": marginals}
     return edges, diagnostics
 
 
@@ -84,6 +133,9 @@ def main():
     parser.add_argument("--pseudocount", type=float, default=0.5)
     parser.add_argument("--inference-pseudocount", type=float)
     parser.add_argument("--alpha", type=float, default=0.05)
+    parser.add_argument("--reference", choices=REFERENCES, default="trace")
+    parser.add_argument("--marginals", choices=("empirical", "nb", "zinb"), default="empirical",
+                        help="empirical CDFs, or ML-fitted NB/ZINB with the Fisher-information correction")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -104,10 +156,13 @@ def main():
             matrix, genes, min_pop=args.min_pop, min_expected=args.min_expected,
             seed=args.seed + index, pseudocount=args.pseudocount,
             inference_pseudocount=args.inference_pseudocount, alpha=args.alpha,
+            reference=args.reference, marginals=args.marginals,
         )
         diagnostics["donors"] = int(np.unique(donors).size) if donors is not None else None
         diagnostics["counts_sha256"] = counts_digest(args.counts[index])
-        frame.to_csv(args.out / f"edges_{name}_empirical_trace.csv.gz", index=False)
+        # Downstream scripts read the empirical name; the reference is recorded in the manifest.
+        suffix = "empirical_trace" if args.marginals == "empirical" else f"{args.marginals}_fisher"
+        frame.to_csv(args.out / f"edges_{name}_{suffix}.csv.gz", index=False)
         manifest["cohorts"][name] = diagnostics
         print(f"{name}: {diagnostics}", flush=True)
     (args.out / "empirical_run.json").write_text(json.dumps(manifest, indent=2) + "\n")

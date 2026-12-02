@@ -39,9 +39,28 @@ from scipy.stats import nbinom, norm
 from sklearn.feature_selection import mutual_info_regression
 from tqdm import tqdm
 
-from fastGeneMI import mim_MM_cpp
+from discrete_mi import discrete_mi_matrix, nb_categories, truncated_normal_categories
 
 np.random.seed(42)
+
+# Benchmark designs. The reference MI is the exact MI of the discretised data each estimator
+# receives, computed from the generating Gaussian copula (discrete_mi.py), not the continuous
+# formula -0.5 (1 - alpha)^2 log(1 - rho^2).
+NB_SHAPE, NB_PROB = 1.0, 0.1
+NORMAL_MEAN, NORMAL_SD = 200.0, 10.0
+
+
+def _fastgenemi(name):
+    """FastGeneMI is only needed for the method comparison; import it on demand."""
+    import fastGeneMI
+
+    return getattr(fastGeneMI, name)
+
+
+def continuous_gaussian_mi(corr):
+    mi = -0.5 * np.log(1 - corr**2)
+    np.fill_diagonal(mi, 0.0)
+    return mi
 
 
 def save_dataset_hdf5(filename, **datasets):
@@ -242,8 +261,8 @@ def estimate_mi_nb(samples, means, r_list, alphas, min_bin_content=20):
 
 def get_mi_estimate_nb(n_genes=250, n_samples=10000, min_bin_content=20, alpha=0.0):
 
-    r_list = np.ones(n_genes) * 1.0
-    p_list = np.ones(n_genes) * 0.1
+    r_list = np.ones(n_genes) * NB_SHAPE
+    p_list = np.ones(n_genes) * NB_PROB
 
     alphas = np.full(r_list.shape, alpha)
 
@@ -257,12 +276,10 @@ def get_mi_estimate_nb(n_genes=250, n_samples=10000, min_bin_content=20, alpha=0
     mi_nb = estimate_mi_nb(
         samples, means, r_list, alphas, min_bin_content=min_bin_content
     )
-    mi_analytical = -0.5 * np.log(1 - corr_matrix**2)
+    # Every gene shares the same marginal, so one category set serves all pairs.
+    mi_exact = discrete_mi_matrix(corr_matrix, nb_categories(r_list[0], p_list[0], alpha))
 
-    for i in range(len(mi_analytical)):
-        mi_analytical[i, i] = 0
-
-    return mi_nb, mi_analytical, corr_matrix, samples
+    return mi_nb, mi_exact, corr_matrix, samples
 
 
 def get_mi_estimate_normal(
@@ -279,14 +296,17 @@ def get_mi_estimate_normal(
 
 
     mean = np.zeros(n_genes)
-    sigmas = np.ones(n_genes) * 10.0
+    sigmas = np.ones(n_genes) * NORMAL_SD
     cov = corr_matrix * np.outer(sigmas, sigmas)
     samples_n = np.random.multivariate_normal(mean, cov, size=n_samples)
 
-    samples_n += 200
+    samples_n += NORMAL_MEAN
 
-    means = np.mean(samples_n, axis=0)
-    variances = np.var(samples_n, axis=0)
+    # Fit the marginals to the integer-truncated values MIMIQ receives. MIMIQ's normal CDF is
+    # Phi((k + 0.5 - mean) / sd), so the mean of floor(X) (about mean - 0.5) reproduces the CDF
+    # of the truncated variable; the continuous mean would misplace every cut point by half a unit.
+    means = np.mean(samples_n.astype(np.int32), axis=0)
+    variances = np.var(samples_n.astype(np.int32), axis=0)
 
     sns.histplot(samples_n[:, 0])
     plt.savefig("normal.pdf")
@@ -307,9 +327,11 @@ def get_mi_estimate_normal(
     for i in range(n_genes):
         mi[i, i] = 0
 
-    mi_analytical = -0.5 * np.log(1 - corr_matrix**2)
+    # Exact MI of int(X), the data MIMIQ and FastGeneMI receive. The continuous formula
+    # remains exact for estimators given the untruncated samples (scikit-learn).
+    mi_exact = discrete_mi_matrix(corr_matrix, truncated_normal_categories(NORMAL_MEAN, NORMAL_SD))
 
-    return mi, mi_analytical, corr_matrix, samples_n
+    return mi, mi_exact, corr_matrix, samples_n
 
 
 def compute_mi_regression(matrix):
@@ -376,19 +398,16 @@ def _to_grayscale(rgb01):
     return np.array([y, y, y])
 
 
-def plot_versus_size():
+def plot_versus_size(zi=0.2, diagnostics=False):
 
     min_bin_content = 25
     n_samples = 10000
     n_genes = 50
-    zi = 0.0
 
     print("getting NB estimate")
     mi_nb, mi_analytical, nb_corr, samples_nb = get_mi_estimate_nb(
         min_bin_content=min_bin_content, n_genes=n_genes, n_samples=n_samples, alpha=zi
     )
-
-    mi_analytical *= (1 - zi) ** 2
 
     save_dataset_hdf5(
         "test_dataset_nb.h5",
@@ -448,7 +467,7 @@ def plot_versus_size():
     ax.tick_params(axis="both", which="major", labelsize=21)
 
     plt.xlabel("Estimated MI", fontsize=24)
-    plt.ylabel("Analytical MI", fontsize=24)
+    plt.ylabel("Exact MI", fontsize=24)
 
     plt.plot([-1, -1], [-1, -1], color="#19647E", label="Normal")
     plt.plot([-1, -1], [-1, -1], color="#EE964B", label="NB")
@@ -468,6 +487,7 @@ def plot_versus_size():
     ratio_normal_std = []
     ratio_nb_median = []
     ratio_nb_std = []
+    size_rows = []
 
     upper_template = np.triu(np.ones((n_genes, n_genes), dtype=bool), 1)
 
@@ -487,8 +507,6 @@ def plot_versus_size():
             n_samples=n_cells,
         )
 
-        mi_analytical_nb_c *= (1 - zi) ** 2
-
         upper = upper_template
 
         mask_nb = (mi_analytical_nb_c > 0) & upper
@@ -507,6 +525,8 @@ def plot_versus_size():
         ratio_nb_std.append(np.std(ratios_nb))
         ratio_normal_median.append(np.median(ratios_norm))
         ratio_normal_std.append(np.std(ratios_norm))
+        size_rows.append((n_cells, ratio_normal_median[-1], ratio_normal_std[-1],
+                          ratio_nb_median[-1], ratio_nb_std[-1]))
 
     fig, ax = plt.subplots()
 
@@ -529,7 +549,7 @@ def plot_versus_size():
         ratio_nb_median,
         yerr=ratio_nb_std,
         fmt="-o",
-        label="NB marginals (+ 20% ZI)",
+        label=f"NB marginals (+ {zi:.0%} ZI)" if zi > 0 else "NB marginals",
         linewidth=3,
         markersize=10,
         color="#FF715B",
@@ -543,7 +563,7 @@ def plot_versus_size():
     ax.tick_params(axis="both", which="major", labelsize=21)
 
     plt.xlabel("Number of observations", fontsize=24)
-    plt.ylabel("Median (estimated - analytical) MI", fontsize=24)
+    plt.ylabel("Median (estimated - exact) MI", fontsize=24)
     # plt.ylim(-0.05, 0.075)
     plt.axhline(0.0, linestyle="--", color="gray", linewidth=3)
     plt.legend(fontsize=21, loc="best", frameon=False)
@@ -551,6 +571,12 @@ def plot_versus_size():
     plt.savefig("mi_normal_difference.png", dpi=300, bbox_inches="tight")
     plt.savefig("mi_normal_difference.pdf", dpi=300, bbox_inches="tight")
     plt.clf()
+    np.savetxt("mi_normal_difference.csv", np.array(size_rows), delimiter=",", comments="",
+               header="n_cells,normal_median,normal_sd,nb_median,nb_sd")
+
+    if not diagnostics:
+        return
+    mim_ML_cpp = _fastgenemi("mim_ML_cpp")
 
     samples_int = np.round(samples.copy(), 0).astype(np.int64)
     print(samples_int.shape)
@@ -587,7 +613,7 @@ def plot_versus_size():
     ax.tick_params(axis="both", which="major", labelsize=21)
 
     plt.xlabel("Estimated MI", fontsize=24)
-    plt.ylabel("Analytical MI", fontsize=24)
+    plt.ylabel("Exact MI", fontsize=24)
     plt.savefig("mi_normal_sklearn_vs_mi_normal_analytical.png")
     plt.clf()
 
@@ -599,12 +625,12 @@ def plot_versus_size():
     ax.tick_params(axis="both", which="major", labelsize=21)
 
     plt.xlabel("Estimated MI", fontsize=24)
-    plt.ylabel("Analytical MI", fontsize=24)
+    plt.ylabel("Exact MI", fontsize=24)
     plt.savefig("mi_nb_sklearn_vs_mi_nb_analytical.png")
     plt.clf()
 
 
-def plot_bars():
+def plot_bars(allow_missing_fastgenemi=False):
 
     n_samples = 10000
     min_bin_content = 50
@@ -616,7 +642,7 @@ def plot_bars():
 
     print("FAST MI")
 
-    mi_fast_normal, mi_ana_normal, _, samples_normal = get_mi_estimate_normal(
+    mi_fast_normal, mi_ana_normal, corr_normal, samples_normal = get_mi_estimate_normal(
         min_bin_content=min_bin_content, n_genes=n_genes, n_samples=n_samples
     )
 
@@ -627,8 +653,16 @@ def plot_bars():
     mi_fast_nbzi, mi_ana_nbzi, _, samples_nbzi = get_mi_estimate_nb(
         min_bin_content=min_bin_content, n_genes=n_genes, n_samples=n_samples, alpha=zi
     )
-    mi_ana_nbzi *= (1.0 - zi) ** 2
+    # scikit-learn receives the untruncated Normal samples, whose exact MI is continuous.
+    mi_ana_normal_continuous = continuous_gaussian_mi(corr_normal)
 
+    try:
+        mim_MM_cpp = _fastgenemi("mim_MM_cpp")
+    except ImportError:
+        if not allow_missing_fastgenemi:
+            raise
+        print("FastGeneMI unavailable: its bars are left empty (check run only).")
+        mim_MM_cpp = lambda samples, n_cores: np.full((samples.shape[1],) * 2, np.nan)
 
     mi_fgm_normal = mim_MM_cpp(samples_normal.astype(int), n_cores=n_cores)
     mi_fgm_nb = mim_MM_cpp(samples_nb.astype(int), n_cores=n_cores)
@@ -651,7 +685,7 @@ def plot_bars():
             ],
             [
                 _median_est_minus_analytical(
-                    mi_sklearn_normal, mi_ana_normal, upper_template
+                    mi_sklearn_normal, mi_ana_normal_continuous, upper_template
                 ),
                 _median_est_minus_analytical(mi_sklearn_nb, mi_ana_nb, upper_template),
                 _median_est_minus_analytical(
@@ -682,7 +716,7 @@ def plot_bars():
             ],
             [
                 _median_err_est_minus_analytical(
-                    mi_sklearn_normal, mi_ana_normal, upper_template
+                    mi_sklearn_normal, mi_ana_normal_continuous, upper_template
                 ),
                 _median_err_est_minus_analytical(
                     mi_sklearn_nb, mi_ana_nb, upper_template
@@ -706,6 +740,11 @@ def plot_bars():
 
     methods = ["MIMIQ", "scikit-learn (kNN)", "FastGeneMI"]
     distributions = ["Normal marginals", "NB marginals", "NB marginals (+ 20% ZI)"]
+    with open("mi_method_comparison.csv", "w") as handle:
+        handle.write("method,marginals,median_difference,median_error\n")
+        for j, method in enumerate(methods):
+            for i, distribution in enumerate(distributions):
+                handle.write(f"{method},{distribution},{median_differences[j, i]},{median_errors[j, i]}\n")
 
     base_colors_hex = [
         "#FF715B",
@@ -764,12 +803,14 @@ def plot_bars():
     ax.set_xticks(x)
     ax.set_xticklabels(methods, fontsize=21)
     ax.tick_params(axis="y", labelsize=21)
-    ax.set_ylabel("Median (estimated - analytical) MI", fontsize=24)
+    ax.set_ylabel("Median (estimated - exact) MI", fontsize=24)
     ax.set_xlabel("MI Estimation Method", fontsize=24)
     ax.legend(loc="upper left", handles=handles, fontsize=21, frameon=False)
     ax.axhline(0.0, color="gray", linestyle="--", linewidth=2)
 
-    plt.ylim(-0.01, 0.09)
+    # Published limits, widened only if a bar would otherwise be clipped.
+    lower = min(-0.01, np.nanmin(median_differences - median_errors) - 0.005)
+    plt.ylim(lower, max(0.09, np.nanmax(median_differences + median_errors) + 0.005))
 
     plt.tight_layout()
     plt.savefig("mi_method_comparison.png", dpi=300, bbox_inches="tight")
@@ -820,17 +861,85 @@ def plot_bars():
     ax.set_xticks(x)
     ax.set_xticklabels(methods, fontsize=21)
     ax.tick_params(axis="y", labelsize=21)
-    ax.set_ylabel("Median (estimated - analytical) MI", fontsize=24)
+    ax.set_ylabel("Median (estimated - exact) MI", fontsize=24)
     ax.set_xlabel("MI Estimation Method", fontsize=24)
     ax.legend(loc="center left", handles=handles, fontsize=21, frameon=False)
     ax.axhline(0.0, color="gray", linestyle="--", linewidth=2)
 
     plt.tight_layout()
-    plt.savefig("mi_method_comparison.png", dpi=300, bbox_inches="tight")
-    plt.savefig("mi_method_comparison.pdf", dpi=300, bbox_inches="tight")
+    plt.savefig("mi_method_comparison_no_errors.png", dpi=300, bbox_inches="tight")
+    plt.savefig("mi_method_comparison_no_errors.pdf", dpi=300, bbox_inches="tight")
     plt.clf()
 
 
+def plot_reference_comparison():
+    """Supplementary figure: exact discrete MI against the continuous approximation.
+
+    Written as two square panels in the Fig. 3 style; panel letters are added in LaTeX.
+    """
+    from matplotlib.lines import Line2D
+
+    rhos = np.linspace(0.02, 0.95, 48)
+    cases = [
+        ("Normal marginals", truncated_normal_categories(NORMAL_MEAN, NORMAL_SD), 0.0, "#1EA896"),
+        ("NB marginals", nb_categories(NB_SHAPE, NB_PROB), 0.0, "#1D3557"),
+        ("NB marginals (+ 20% ZI)", nb_categories(NB_SHAPE, NB_PROB, 0.2), 0.2, "#FF715B"),
+    ]
+    rows, curves = [], []
+    for label, categories, zi, color in cases:
+        exact = np.array([discrete_mi_matrix(np.array([[1.0, r], [r, 1.0]]), categories)[0, 1] for r in rhos])
+        approx = -0.5 * (1.0 - zi) ** 2 * np.log(1.0 - rhos**2)
+        rows += [(label, r, e, a) for r, e, a in zip(rhos, exact, approx)]
+        curves.append((label, color, exact, approx))
+
+    fig, ax = plt.subplots()
+    for label, color, exact, approx in curves:
+        ax.plot(rhos, exact, color=color, linewidth=3)
+        ax.plot(rhos, approx, color=color, linewidth=3, linestyle=":")
+    handles = [Line2D([], [], color=color, linewidth=3, label=label) for label, color, _, _ in curves]
+    handles += [Line2D([], [], color="black", linewidth=3, label="Exact discrete MI"),
+                Line2D([], [], color="black", linewidth=3, linestyle=":", label="Continuous approximation")]
+    ax.legend(handles=handles, fontsize=18, frameon=False, loc="upper left")
+    ax.tick_params(axis="both", which="major", labelsize=21)
+    plt.xlabel(r"Latent correlation $\rho$", fontsize=24)
+    plt.ylabel("MI (nats)", fontsize=24)
+    plt.savefig("mi_exact_vs_continuous.png", dpi=300, bbox_inches="tight")
+    plt.savefig("mi_exact_vs_continuous.pdf", dpi=300, bbox_inches="tight")
+    plt.clf()
+
+    fig, ax = plt.subplots()
+    for label, color, exact, approx in curves:
+        ax.plot(rhos, approx - exact, color=color, linewidth=3, label=label)
+    ax.axhline(0.0, linestyle="--", color="gray", linewidth=3)
+    ax.tick_params(axis="both", which="major", labelsize=21)
+    ax.legend(fontsize=21, frameon=False, loc="lower left")
+    plt.xlabel(r"Latent correlation $\rho$", fontsize=24)
+    plt.ylabel("Approximate - exact MI (nats)", fontsize=24)
+    plt.savefig("mi_exact_vs_continuous_difference.png", dpi=300, bbox_inches="tight")
+    plt.savefig("mi_exact_vs_continuous_difference.pdf", dpi=300, bbox_inches="tight")
+    plt.clf()
+
+    with open("mi_exact_vs_continuous.csv", "w") as handle:
+        handle.write("marginals,rho,exact_mi,continuous_formula_mi\n")
+        handle.writelines(f"{label},{r},{e},{a}\n" for label, r, e, a in rows)
+
+
 if __name__ == "__main__":
-    plot_versus_size()
-    plot_bars()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Figure 3 MI benchmarks against the exact discrete MI.")
+    parser.add_argument("--panels", nargs="+", choices=("size", "bars", "reference"),
+                        default=["size", "bars", "reference"])
+    parser.add_argument("--size-zi", type=float, default=0.2,
+                        help="zero inflation for the NB series in Fig. 3B (the legend says 20%%)")
+    parser.add_argument("--allow-missing-fastgenemi", action="store_true",
+                        help="check run only: leave the FastGeneMI bars empty if it is not installed")
+    parser.add_argument("--diagnostics", action="store_true",
+                        help="also write the FastGeneMI/scikit-learn scatter diagnostics after Fig. 3B")
+    args = parser.parse_args()
+    if "size" in args.panels:
+        plot_versus_size(zi=args.size_zi, diagnostics=args.diagnostics)
+    if "bars" in args.panels:
+        plot_bars(allow_missing_fastgenemi=args.allow_missing_fastgenemi)
+    if "reference" in args.panels:
+        plot_reference_comparison()

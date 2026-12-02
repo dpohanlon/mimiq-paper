@@ -205,3 +205,12 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Paper outputs, data and manuscript files are kept out of this code-only repository
+.DS_Store
+figures/
+figures_unsmoothed/
+paper_assets/
+revision_data/
+revision_final/
+*.png

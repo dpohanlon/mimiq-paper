@@ -14,7 +14,7 @@ import pandas as pd
 from scipy.stats import nbinom, norm, t
 
 from discrete_mi import discrete_gaussian_copula_mi
-from empirical_paper import empirical_pair_results
+from empirical_paper import REFERENCES, empirical_pair_statistics, pair_pvalues
 from paper_plot_style import plot_leaf_sensitivity, plot_power, plot_type1_from_summary
 
 
@@ -41,20 +41,23 @@ def model_data(n, args, rep, shape, probability, stage):
 
 
 def evaluate(x, seed, leaf, pseudocount, inference_pseudocount):
+    """Return MI, p-values for each reference, nominal p-values, df, trace and seconds."""
     started = perf_counter()
-    _, mi, q, df, tau, p, nominal, _ = empirical_pair_results(
+    _, mi, q, df, tau, tau2 = empirical_pair_statistics(
         x, min_pop=leaf, min_expected=5.0, seed=seed, pseudocount=pseudocount,
         inference_pseudocount=inference_pseudocount,
     )
     seconds = perf_counter() - started
-    return mi, p, nominal, df, tau, seconds
+    pvalues = {reference: pair_pvalues(q, df, tau, tau2, reference)[0] for reference in REFERENCES}
+    nominal = pair_pvalues(q, df, tau, tau2)[1]
+    return mi, pvalues, nominal, df, tau, seconds
 
 
-def render(data, leaf_data, output, variant):
-    selection = data[(data.alpha == 0.05) & (data.method == "empirical_trace")]
+def render(data, leaf_data, output, variant, reference="trace"):
+    selection = data[(data.alpha == 0.05) & (data.method == f"empirical_{reference}")]
     null = selection[selection.rho == 0].pivot(index="N", columns="replicate", values="rejection")
     type1 = null.mean(axis=1)
-    prefix = output / f"chi2_validation_nb_crossfit_empirical_trace_{variant}"
+    prefix = output / f"chi2_validation_nb_crossfit_empirical_{reference}_{variant}"
     plot_type1_from_summary(null.index, type1, null.std(axis=1, ddof=0), 0.05, prefix)
     if (type1 < 0.02).any() or (type1 > 0.085).any():
         print("The original paper axis clips one or more Type I means; see the full numeric table.", flush=True)
@@ -80,11 +83,13 @@ def main():
     parser.add_argument("--variant", default="candidate")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--render-only", action="store_true")
+    parser.add_argument("--reference", choices=REFERENCES, default="trace")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     results_path = args.out / "empirical_calibration_replicates.csv"
     if args.render_only:
-        render(pd.read_csv(results_path), pd.read_csv(args.out / "revision_empirical_leaf_sensitivity.csv"), args.out, args.variant)
+        render(pd.read_csv(results_path), pd.read_csv(args.out / "revision_empirical_leaf_sensitivity.csv"), args.out,
+               args.variant, args.reference)
         return
     panel = np.random.default_rng(np.random.SeedSequence([args.seed, 0]))
     shape = panel.uniform(1, 20, args.block_size * len(RHOS))
@@ -100,11 +105,12 @@ def main():
     for n in sample_sizes:
         for rep in range(args.reps):
             x, seed = model_data(n, args, rep, shape, probability, 1)
-            _, p, nominal, df, tau, seconds = evaluate(x, seed, 50, args.pseudocount, args.inference_pseudocount)
+            _, pvalues, nominal, df, tau, seconds = evaluate(x, seed, 50, args.pseudocount, args.inference_pseudocount)
             timings.append({"N": n, "replicate": rep, "seconds": seconds,
                             "median_fraction_df_removed": np.median((tau[df > 0] / df[df > 0])) if np.any(df > 0) else np.nan,
                             "null_zero_df": np.mean(df[null] == 0)})
-            for method, values in (("empirical_trace", p), ("empirical_nominal", nominal)):
+            methods = {f"empirical_{reference}": p for reference, p in pvalues.items()}
+            for method, values in (methods | {"empirical_nominal": nominal}).items():
                 for rho, group in groups.items():
                     vg = values[group]
                     for alpha in LEVELS:
@@ -130,7 +136,8 @@ def main():
     for rep in range(args.leaf_reps):
         x, seed = model_data(10000, args, rep, shape, probability, 2)
         for leaf in LEAVES:
-            mi, p, _, df, tau, _ = evaluate(x, seed, leaf, args.pseudocount, args.inference_pseudocount)
+            mi, pvalues, _, df, tau, _ = evaluate(x, seed, leaf, args.pseudocount, args.inference_pseudocount)
+            p = pvalues[args.reference]
             leaf_rows.append({"N": 10000, "min_pop": leaf, "replicate": rep,
                               "mi_median_absolute_error": np.median(np.abs(mi[signal] - truth)),
                               "type1_error": np.mean(p[null] <= 0.05),
@@ -138,7 +145,7 @@ def main():
                               "zero_df_fraction": np.mean(df[null] == 0),
                               "median_trace_removed": np.median(tau[null])})
         print(f"Completed empirical leaf replicate {rep + 1}/{args.leaf_reps}", flush=True)
-    render(data, pd.DataFrame(leaf_rows), args.out, args.variant)
+    render(data, pd.DataFrame(leaf_rows), args.out, args.variant, args.reference)
     metadata = vars(args) | {"out": str(args.out), "sample_sizes": sample_sizes.tolist(), "rhos": RHOS,
                              "mimiq": mimiq.__file__, "matplotlib": matplotlib.__version__, "leaves": LEAVES}
     (args.out / "empirical_simulation_run.json").write_text(json.dumps(metadata, indent=2) + "\n")
