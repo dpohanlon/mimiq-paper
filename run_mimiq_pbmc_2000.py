@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the 2,000-gene naïve CD4 paper workflow on ruben."""
+"""Run the 2,000-gene naïve CD4 paper workflow."""
 
 import argparse
 import csv
@@ -22,25 +22,19 @@ DE_PLOT = "de/plots/de_top_covid_binary_COVID_vs_Not-COVID.pdf"
 
 
 def parse_args():
-    home = Path.home()
-    raw = home / "meyer_pbmcs" / "meyer_nikolic_covid_pbmc_raw.h5ad"
-    if not raw.is_file() and (home / raw.name).is_file():
-        raw = home / raw.name
-    revision = home / "mimiq_pbmc_revision"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, default=home / "OUT_TCELL_REWIRING_5N_BOTH_SUBTYPES")
-    parser.add_argument("--raw-h5ad", type=Path, default=raw)
-    parser.add_argument("--suite", type=Path, default=home / "mi_empirical_work")
-    parser.add_argument("--mimiq-python", type=Path, default=revision / "mi_empirical_work/mimiq-build/python",
+    parser.add_argument("--archive", type=Path, required=True,
+                        help="Directory containing qc/qc_obs_metrics.csv.gz")
+    parser.add_argument("--raw-h5ad", type=Path, required=True)
+    parser.add_argument("--suite", type=Path, default=Path(__file__).parent,
+                        help="Directory containing the workflow scripts")
+    parser.add_argument("--mimiq-python", type=Path, required=True,
                         help="Python module directory of the existing patched MIMIQ build")
-    parser.add_argument("--out", type=Path, help="New run directory under ~/mimiq_pbmc_revision by default")
+    parser.add_argument("--out", type=Path, required=True, help="New run directory")
     parser.add_argument("--binomial-thin", action="store_true", help="Use November-style thinning before HVG selection")
     parser.add_argument("--resume", action="store_true", help="Continue a run created by this script with the same inputs")
     parser.add_argument("--check", action="store_true", help="Check inputs and the Python environment without starting a run")
     args = parser.parse_args()
-    if args.out is None:
-        suffix = "_thinned" if args.binomial_thin else ""
-        args.out = revision / f"pbmc_empirical_run_2000{suffix}"
     for name in ("archive", "raw_h5ad", "suite", "mimiq_python", "out"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
     return args
@@ -97,7 +91,7 @@ def validate_export(count_paths, qc_cells, archive, prep_dir, thinned):
         with np.load(path, allow_pickle=False) as data:
             missing = {"counts", "genes", "cell_ids", "donors", "covid_status"}.difference(data.files)
             if missing:
-                raise ValueError(f"{path} lacks {', '.join(sorted(missing))}. Use the newer ~/mi_empirical_work suite.")
+                raise ValueError(f"{path} lacks {', '.join(sorted(missing))}. Check that --suite points to the current workflow scripts.")
             counts = data["counts"]
             if counts.shape != (n_cells, N_GENES) or counts.dtype.kind not in "iu":
                 raise ValueError(f"{path} requires integer counts with shape {(n_cells, N_GENES)}; found {counts.shape}")

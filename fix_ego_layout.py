@@ -14,11 +14,10 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-home = Path.home()
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--out", type=Path, default=home / "mimiq_pbmc_revision/pbmc_empirical_run_2000",
+parser.add_argument("--out", type=Path, required=True,
                     help="Output directory of a completed 2,000-gene run")
-parser.add_argument("--suite", type=Path, default=home / "mi_empirical_work",
+parser.add_argument("--suite", type=Path, default=Path(__file__).parent,
                     help="Directory containing the workflow's plotting scripts")
 args = parser.parse_args()
 root = args.out.expanduser().resolve()
