@@ -4,7 +4,7 @@ Analysis and figure scripts for *MIMIQ: Fast mutual information calculation and 
 
 ## Setup
 
-Build the patched MIMIQ following [native/README.md](native/README.md) and put the build's `python` directory on `PYTHONPATH`. Figures 3 and 4 and the real-data timings also need [pyFastGeneMI](https://github.com/dpohanlon/pyfastgenemi).
+Figures 3 and 4 and the real-data timings also need [pyFastGeneMI](https://github.com/dpohanlon/pyfastgenemi).
 
 The PBMC analyses use the raw H5AD from [Yoshida et al.](https://www.nature.com/articles/s41586-021-04345-x), written as `pbmc.h5ad` below.
 
